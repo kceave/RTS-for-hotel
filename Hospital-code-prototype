@@ -1,0 +1,444 @@
+//Author: Josh Keaveny
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#define WIFI_SSID     "Wokwi-GUEST"
+#define WIFI_PASSWORD ""
+#define WIFI_CHANNEL  6
+
+WebServer server(80);
+
+const int LED_HEARTBEAT = 2; 
+const int LED_ALERT     = 15; 
+
+const int WEB_LED1      = 26;
+const int WEB_LED2      = 27;
+
+const int BUTTON_PIN    = 4;
+const int SENSOR_PIN    = 32;
+
+#define AVG_WINDOW          10
+#define SENSOR_THRESHOLD    120
+#define SENSOR_PERIOD_MS    17
+#define LOG_BUFFER_SIZE     50
+#define SENSOR_SEM_DEPTH    20
+
+SemaphoreHandle_t xButtonSem  = nullptr;
+SemaphoreHandle_t xSensorSem  = nullptr; 
+SemaphoreHandle_t xLogMutex  = nullptr; 
+
+QueueHandle_t xLogQueue = nullptr;
+
+volatile bool webLed1State = false;
+volatile bool webLed2State = false;
+
+uint16_t hr_log[LOG_BUFFER_SIZE] = {0};
+volatile int log_index = 0;
+
+volatile int g_latestHR   = 0;
+volatile bool g_alertFlag = false;
+
+void safeLog(const char *msg) 
+{
+  if (xLogMutex) {
+    if (xSemaphoreTake(xLogMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      Serial.println(msg);
+      xSemaphoreGive(xLogMutex);
+    }
+  } else {
+    Serial.println(msg);
+  }
+}
+
+void safeLogf(const char *fmt, ...) 
+{
+  if (!xLogMutex || xSemaphoreTake(xLogMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    char buf[128];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    Serial.println(buf);
+    if (xLogMutex) xSemaphoreGive(xLogMutex);
+  }
+}
+
+
+String systemModeString()
+{
+  return g_alertFlag ? "ALERT" : "NORMAL";
+}
+
+void handleRoot() {
+  int latest;
+  bool alert;
+  if (xLogMutex && xSemaphoreTake(xLogMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+    latest = g_latestHR;
+    alert = g_alertFlag;
+    xSemaphoreGive(xLogMutex);
+  } else {
+    latest = g_latestHR;
+    alert  = g_alertFlag;
+  }
+
+  String response = R"(
+    <!DOCTYPE html><html>
+      <head>
+        <title>ESP32 Heart Monitor</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta http-equiv="refresh" content="5">
+        <style>
+          html { font-family: sans-serif; text-align: center; }
+          body { display: inline-flex; flex-direction: column; }
+          h1 { margin-bottom: 0.5em; }
+          .status { margin-bottom: 1em; }
+          .alert { color: red; font-weight: bold; }
+          .ok    { color: green; font-weight: bold; }
+          .btn { background-color: #5B5; border: none; color: #fff; padding: 0.5em 1em;
+                 font-size: 1.5em; text-decoration: none; border-radius: 0.3em; }
+          .btn.OFF { background-color: #444; }
+          .grid { display: grid; grid-template-columns: 1fr 1fr; grid-gap: 1em; }
+        </style>
+      </head>
+
+      <body>
+        <h1>ESP32 Heart Rate Monitor</h1>
+        <div class="status">
+          <p>Current HR: HRVAL bpm</p>
+          <p>System mode: MODE</p>
+          <p class="ALERTCLASS">ALERTTEXT</p>
+        </div>
+
+        <h2>Remote LED Controls</h2>
+        <div class="grid">
+          <div>
+            <h3>LED 1</h3>
+            <a href="/toggle/1" class="btn LED1CLASS">LED1TEXT</a>
+          </div>
+          <div>
+            <h3>LED 2</h3>
+            <a href="/toggle/2" class="btn LED2CLASS">LED2TEXT</a>
+          </div>
+        </div>
+      </body>
+    </html>
+  )";
+
+  response.replace("HRVAL", String(latest));
+  response.replace("MODE", systemModeString());
+
+  if (alert) {
+    response.replace("ALERTCLASS", "alert");
+    response.replace("ALERTTEXT", "ALERT: High heart rate detected!");
+  } else {
+    response.replace("ALERTCLASS", "ok");
+    response.replace("ALERTTEXT", "Status normal");
+  }
+
+  bool led1 = webLed1State;
+  bool led2 = webLed2State;
+
+  response.replace("LED1TEXT", led1 ? "ON" : "OFF");
+  response.replace("LED2TEXT", led2 ? "ON" : "OFF");
+  response.replace("LED1CLASS", led1 ? "" : "OFF");
+  response.replace("LED2CLASS", led2 ? "" : "OFF");
+
+  server.send(200, "text/html", response);
+}
+
+void handleToggle1() 
+{
+  webLed1State = !webLed1State;
+  digitalWrite(WEB_LED1, webLed1State);
+  safeLog("[WEB] Toggled LED1");
+  handleRoot();
+}
+
+void handleToggle2() 
+{
+  webLed2State = !webLed2State;
+  digitalWrite(WEB_LED2, webLed2State);
+  safeLog("[WEB] Toggled LED2");
+  handleRoot();
+}
+
+//tasks
+
+void heartbeatTask(void *pvParameters) //soft task, not much consequence to missing the blink
+{
+  (void)pvParameters;
+  bool state = false;
+  TickType_t lastWake = xTaskGetTickCount();
+  TickType_t lastTick = lastWake;
+
+  for (;;)
+  {
+    TickType_t now = xTaskGetTickCount();
+    uint32_t period = (now - lastTick) * portTICK_PERIOD_MS;
+    lastTick = now;
+
+    safeLogf("[PERIOD] HEARTBEAT = %u ms", period);
+
+    digitalWrite(LED_HEARTBEAT, !digitalRead(LED_HEARTBEAT));
+    vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(500));
+  }
+
+
+  safeLog("[TASK] Heartbeat started");
+  for (;;) {
+    state = !state;
+    digitalWrite(LED_HEARTBEAT, state);
+    vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(500));
+  }
+}
+
+
+void IRAM_ATTR button_isr_handler() //HARD, all interrupts are hard deadlines
+{
+    static uint32_t last_isr_time = 0;
+    uint32_t current_time = xTaskGetTickCountFromISR();
+
+    // Debounce
+    if ((current_time - last_isr_time) > pdMS_TO_TICKS(200))
+    {
+        BaseType_t xHigherWoken = pdFALSE;
+        xSemaphoreGiveFromISR(xButtonSem, &xHigherWoken);
+        portYIELD_FROM_ISR(xHigherWoken);
+        last_isr_time = current_time;
+    }
+}
+
+
+
+void sensorTask(void *pvParameters) //HARD task, if missed we have inaccurate reading of level
+{
+  (void)pvParameters;
+  int readings[AVG_WINDOW] = {0};
+  int idx = 0;
+  int sum = 0;
+  int hr = 0;
+  int raw = 0;
+  const int SENSOR_PULSE_PIN = 25;
+  pinMode(SENSOR_PULSE_PIN, OUTPUT);
+
+  for (int i = 0; i < AVG_WINDOW; i++)
+  {
+    raw = analogRead(SENSOR_PIN);
+    hr = 40 + (raw * 140) / 4095;
+    readings[i] = hr;
+    sum += hr;
+  }
+
+  TickType_t lastWake = xTaskGetTickCount();
+  safeLog("[TASK] Sensor started");
+
+  for (;;) {
+  digitalWrite(SENSOR_PULSE_PIN, HIGH);
+  digitalWrite(SENSOR_PULSE_PIN, LOW);
+
+    raw = analogRead(SENSOR_PIN);
+    hr = 40 + (raw * 140) / 4095;
+
+    sum -= readings[idx];
+    readings[idx] = hr;
+    sum += hr;
+    idx = (idx + 1) % AVG_WINDOW;
+
+    int avg = sum / AVG_WINDOW;
+    if (xLogMutex && xSemaphoreTake(xLogMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+      g_latestHR = avg;
+      xSemaphoreGive(xLogMutex);
+    } else {
+      g_latestHR = avg;
+    }
+
+    if (xLogMutex && xSemaphoreTake(xLogMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+      hr_log[log_index] = avg;
+      log_index = (log_index + 1) % LOG_BUFFER_SIZE;
+      xSemaphoreGive(xLogMutex);
+    } else {
+      hr_log[log_index] = avg;
+      log_index = (log_index + 1) % LOG_BUFFER_SIZE;
+    }
+
+    if (avg > SENSOR_THRESHOLD) {
+      g_alertFlag = true;
+      if (xSensorSem) {
+        xSemaphoreGive(xSensorSem);
+      }
+    } else {
+      g_alertFlag = false;
+    }
+
+  if (xLogQueue) 
+  {
+  int copy = avg;
+  xQueueSend(xLogQueue, &copy, 0);  // non-blocking send
+  }
+
+    vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(SENSOR_PERIOD_MS));
+  }
+}
+
+void buttonTask(void *pvParameters)
+{
+  (void)pvParameters;
+  safeLog("[TASK] Button watcher started");
+
+  const TickType_t debounceMs = 200;
+  TickType_t lastPressTime = 0;
+  int lastState = HIGH; //AI help here to understand the state concept
+
+  for (;;) {
+    int state = digitalRead(BUTTON_PIN);
+
+    if (state == LOW && lastState == HIGH)
+     {
+      TickType_t now = xTaskGetTickCount();
+      if ((now - lastPressTime) > pdMS_TO_TICKS(debounceMs)) {
+        lastPressTime = now;
+        if (xButtonSem) {
+          xSemaphoreGive(xButtonSem);
+        }
+      }
+    }
+
+    lastState = state;
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+
+void eventTask(void *pvParameters) //mixed task depending on if we are doing extra checks, then its soft, anything else, hard. Not much consequence to missing t
+{
+  (void)pvParameters;
+  safeLog("[TASK] Event handler started");
+
+  for (;;)
+  {
+    bool handled = false;
+
+    int QueueSample;
+
+    if (xLogQueue && xQueueReceive(xLogQueue, &QueueSample, 0) == pdTRUE)
+    {
+    handled = true;
+    }
+
+    if (xSensorSem && xSemaphoreTake(xSensorSem, 0) == pdTRUE) {
+      handled = true;
+      safeLog("[EVENT] Sensor threshold crossed – HR high!");
+      digitalWrite(LED_ALERT, HIGH);
+      vTaskDelay(pdMS_TO_TICKS(200));
+      digitalWrite(LED_ALERT, LOW);
+    }
+
+    if (xButtonSem && xSemaphoreTake(xButtonSem, 0) == pdTRUE) 
+    {
+      handled = true;
+
+      uint16_t copy[LOG_BUFFER_SIZE];
+      if (xLogMutex && xSemaphoreTake(xLogMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        memcpy(copy, hr_log, sizeof(copy));
+        xSemaphoreGive(xLogMutex);
+      } else {
+        memcpy(copy, hr_log, sizeof(copy));
+      }
+
+      uint16_t min = 65535;
+      uint16_t max = 0;
+      uint32_t sum = 0;
+      for (int i = 0; i < LOG_BUFFER_SIZE; i++) {
+        uint16_t v = copy[i];
+        if (v < min) min = v;
+        if (v > max) max = v;
+        sum += v;
+      }
+      uint16_t avg = sum / LOG_BUFFER_SIZE;
+
+    int extraChecks = avg / 20;  // avg=100 -> 5 scans, avg=180 -> 9 scans
+    int highCount = 0;
+
+    for (int c = 0; c < extraChecks; c++) //makes a variable count for hihger heasrate and then 
+      {
+        for (int i = 0; i < LOG_BUFFER_SIZE; i++)
+        {
+        if (copy[i] > SENSOR_THRESHOLD)
+          {
+            highCount++;
+          }
+        }
+      }
+
+     safeLogf("[BUTTON] Nurse button pressed – HR log: min=%u max=%u avg=%u "
+         "(extraChecks=%d, highCount=%d)",
+         min, max, avg, extraChecks, highCount);
+      digitalWrite(LED_ALERT, HIGH);
+      vTaskDelay(pdMS_TO_TICKS(300));
+      digitalWrite(LED_ALERT, LOW); //AI to understand the digitial write concept
+    }
+
+    if (!handled) {
+      vTaskDelay(pdMS_TO_TICKS(10));
+    }
+  }
+}
+
+void setup()
+{
+  Serial.begin(115200);
+  delay(100);
+
+  pinMode(LED_HEARTBEAT, OUTPUT); //some help form AI in the Pin modes to understand the idea behind it, wasnt very sure.
+  pinMode(LED_ALERT, OUTPUT);
+  pinMode(WEB_LED1, OUTPUT);
+  pinMode(WEB_LED2, OUTPUT);
+
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  pinMode(SENSOR_PIN, INPUT);
+
+  digitalWrite(LED_HEARTBEAT, LOW);
+  digitalWrite(LED_ALERT, LOW);
+  digitalWrite(WEB_LED1, LOW);
+  digitalWrite(WEB_LED2, LOW);
+
+  xLogMutex = xSemaphoreCreateMutex();
+  xButtonSem = xSemaphoreCreateBinary();
+  xSensorSem = xSemaphoreCreateCounting(SENSOR_SEM_DEPTH, 0);
+
+  xLogQueue = xQueueCreate(10, sizeof(int)); //AI to help process of making the queue.
+
+  safeLog("[INIT] Semaphores and mutex created");
+
+  safeLog("[INIT] Connecting to WiFi...");
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD, WIFI_CHANNEL); //help here from AI to get the SSID and how the whiole wifi begins thing works
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(100);
+    Serial.print(".");
+  }
+  Serial.println();
+  safeLog("[INIT] WiFi connected");
+  safeLogf("[INIT] IP address: %s", WiFi.localIP().toString().c_str());
+
+  server.on("/", handleRoot);
+  server.on("/toggle/1", handleToggle1);
+  server.on("/toggle/2", handleToggle2);
+  server.begin();
+  safeLog("[INIT] HTTP server started");
+
+  attachInterrupt(digitalPinToInterrupt(BUTTON_PIN), button_isr_handler, FALLING);
+  safeLog("Button has ISR attached");
+
+  xTaskCreatePinnedToCore(heartbeatTask, "HEARTBEAT", 2048, NULL, 1, NULL, 1);
+  xTaskCreatePinnedToCore(sensorTask,    "SENSOR",    4096, NULL, 3, NULL, 1);
+  xTaskCreatePinnedToCore(buttonTask,    "BUTTON",    2048, NULL, 4, NULL, 1);
+  xTaskCreatePinnedToCore(eventTask,     "EVENT",     4096, NULL, 2, NULL, 1);
+
+  safeLog("[INIT] Tasks created – system ready");
+}
+
+void loop() 
+{
+  server.handleClient();
+  delay(2);
+}
